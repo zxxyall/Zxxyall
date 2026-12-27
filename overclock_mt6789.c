@@ -22,6 +22,7 @@
 #include <linux/sysfs.h>
 #include <linux/platform_device.h>
 #include <linux/fs.h>
+#include <linux/regulator/consumer.h>
 
 static atomic_t oc_mt6789_suspended = ATOMIC_INIT(0);
 
@@ -2651,6 +2652,238 @@ static void oc_ski_exit(void)
 	}
 }
 
+
+/* -------------------------------------------------------------------------
+ * Experimental CPU VPROC / VSRAM regulator probe & floor control
+ * Uses ONLY opaque public regulator consumer APIs (no vendor struct offsets).
+ * Completely separate from cpu_volt_write_enable (stays 0 / OFF).
+ * Default: all targets 0 (OFF) on module load.
+ * ------------------------------------------------------------------------- */
+#define CPU_VPROC_MIN_UV     500000U
+#define CPU_VPROC_MAX_UV     950000U
+#define CPU_VSRAM_FLOOR_UV   750000U
+#define CPU_VSRAM_MAX_UV     1075000U
+#define CPU_VPROC_DRV_MAX_UV 1293750U
+
+static DEFINE_MUTEX(g_cpu_vproc_lock);
+static struct regulator *g_reg_vp11, *g_reg_vs11;
+static struct regulator *g_reg_vp12, *g_reg_vs12;
+
+static unsigned int cpu_vproc11_uv = 0;
+static unsigned int cpu_vproc12_uv = 0;
+static unsigned int cpu_vsram_margin_uv = 100000U;
+static char cpu_vproc_status[512] = "not probed yet (write 2 to probe, 1 to apply, 0 to release)";
+
+module_param(cpu_vproc11_uv, uint, 0644);
+MODULE_PARM_DESC(cpu_vproc11_uv, "Experimental vproc11 floor uV (0=OFF, range 500000..950000)");
+module_param(cpu_vproc12_uv, uint, 0644);
+MODULE_PARM_DESC(cpu_vproc12_uv, "Experimental vproc12 floor uV (0=OFF, range 500000..950000)");
+module_param(cpu_vsram_margin_uv, uint, 0644);
+MODULE_PARM_DESC(cpu_vsram_margin_uv, "VSRAM margin above vproc in uV (default 100000, clamped 25000..125000)");
+
+static int cpu_vproc_status_get(char *buf, const struct kernel_param *kp)
+{
+	int len;
+
+	mutex_lock(&g_cpu_vproc_lock);
+	len = scnprintf(buf, PAGE_SIZE, "%s\n", cpu_vproc_status);
+	mutex_unlock(&g_cpu_vproc_lock);
+	return len;
+}
+static const struct kernel_param_ops cpu_vproc_status_ops = {
+	.get = cpu_vproc_status_get,
+};
+module_param_cb(cpu_vproc_status, &cpu_vproc_status_ops, NULL, 0444);
+MODULE_PARM_DESC(cpu_vproc_status, "Read-only CPU vproc/vsram probe and apply status");
+
+static struct regulator *oc_reg_get_safe(struct regulator **slot, const char *name)
+{
+	struct regulator *r;
+
+	if (*slot)
+		return *slot;
+	r = regulator_get_optional(NULL, name);
+	if (IS_ERR(r))
+		return r;
+	*slot = r;
+	return r;
+}
+
+static void oc_reg_release_pair(struct regulator **vp, struct regulator **vs,
+				bool reset_vote)
+{
+	if (*vp) {
+		if (reset_vote)
+			regulator_set_voltage(*vp, CPU_VPROC_MIN_UV, CPU_VPROC_DRV_MAX_UV);
+		regulator_put(*vp);
+		*vp = NULL;
+	}
+	if (*vs) {
+		if (reset_vote)
+			regulator_set_voltage(*vs, CPU_VSRAM_FLOOR_UV, CPU_VPROC_DRV_MAX_UV);
+		regulator_put(*vs);
+		*vs = NULL;
+	}
+}
+
+static void cpu_vproc_release_all(void)
+{
+	mutex_lock(&g_cpu_vproc_lock);
+	oc_reg_release_pair(&g_reg_vp11, &g_reg_vs11, true);
+	oc_reg_release_pair(&g_reg_vp12, &g_reg_vs12, true);
+	scnprintf(cpu_vproc_status, sizeof(cpu_vproc_status), "released (stock votes restored)");
+	mutex_unlock(&g_cpu_vproc_lock);
+}
+
+static int cpu_vproc_apply_rail(const char *vp_name, const char *vs_name,
+				struct regulator **vp_slot, struct regulator **vs_slot,
+				unsigned int target_uv, unsigned int margin_uv,
+				char *out, size_t out_sz)
+{
+	struct regulator *vp, *vs;
+	unsigned int vs_target;
+	int before_vp, before_vs, ret_vs, ret_vp;
+	int a0_vp, a50_vp, a500_vp, a500_vs;
+
+	if (target_uv < CPU_VPROC_MIN_UV || target_uv > CPU_VPROC_MAX_UV) {
+		scnprintf(out, out_sz, "%s: FAIL target %u out of %u..%u",
+			  vp_name, target_uv, CPU_VPROC_MIN_UV, CPU_VPROC_MAX_UV);
+		return -EINVAL;
+	}
+
+	vs_target = target_uv + margin_uv;
+	if (vs_target < CPU_VSRAM_FLOOR_UV)
+		vs_target = CPU_VSRAM_FLOOR_UV;
+	if (vs_target > CPU_VSRAM_MAX_UV)
+		vs_target = CPU_VSRAM_MAX_UV;
+
+	vp = oc_reg_get_safe(vp_slot, vp_name);
+	if (IS_ERR(vp)) {
+		scnprintf(out, out_sz, "%s: get FAIL (%ld)", vp_name, PTR_ERR(vp));
+		return PTR_ERR(vp);
+	}
+	vs = oc_reg_get_safe(vs_slot, vs_name);
+	if (IS_ERR(vs)) {
+		scnprintf(out, out_sz, "%s: get FAIL (%ld)", vs_name, PTR_ERR(vs));
+		return PTR_ERR(vs);
+	}
+
+	before_vp = regulator_get_voltage(vp);
+	before_vs = regulator_get_voltage(vs);
+
+	/* Raise VSRAM first, then VPROC. */
+	ret_vs = regulator_set_voltage(vs, (int)vs_target, (int)CPU_VPROC_DRV_MAX_UV);
+	if (ret_vs) {
+		scnprintf(out, out_sz, "%s: set FAIL (%d)", vs_name, ret_vs);
+		return ret_vs;
+	}
+	usleep_range(100, 200);
+	ret_vp = regulator_set_voltage(vp, (int)target_uv, (int)CPU_VPROC_DRV_MAX_UV);
+	if (ret_vp) {
+		scnprintf(out, out_sz, "%s: set FAIL (%d)", vp_name, ret_vp);
+		return ret_vp;
+	}
+
+	a0_vp = regulator_get_voltage(vp);
+	msleep(50);
+	a50_vp = regulator_get_voltage(vp);
+	msleep(450);
+	a500_vp = regulator_get_voltage(vp);
+	a500_vs = regulator_get_voltage(vs);
+
+	scnprintf(out, out_sz,
+		  "%s:%d->set(%u)->%d/%d/%d vs:%d->%d(t=%u)",
+		  vp_name, before_vp, target_uv, a0_vp, a50_vp, a500_vp,
+		  before_vs, a500_vs, vs_target);
+	return 0;
+}
+
+static int cpu_vproc_apply_set(const char *val, const struct kernel_param *kp)
+{
+	unsigned int mode = 0;
+	unsigned int margin;
+	char p1[160] = "vp11:skip";
+	char p2[160] = "vp12:skip";
+	int ret;
+
+	ret = kstrtouint(val, 0, &mode);
+	if (ret)
+		return ret;
+
+	if (mode == 0) {
+		cpu_vproc_release_all();
+		return 0;
+	}
+
+	mutex_lock(&g_cpu_vproc_lock);
+	if (mode == 2) {
+		struct regulator *r;
+		int v11, v12, s11, s12;
+
+		r = regulator_get_optional(NULL, "vproc11");
+		v11 = IS_ERR(r) ? (int)PTR_ERR(r) : regulator_get_voltage(r);
+		if (!IS_ERR(r))
+			regulator_put(r);
+
+		r = regulator_get_optional(NULL, "vproc12");
+		v12 = IS_ERR(r) ? (int)PTR_ERR(r) : regulator_get_voltage(r);
+		if (!IS_ERR(r))
+			regulator_put(r);
+
+		r = regulator_get_optional(NULL, "vsram_proc11");
+		s11 = IS_ERR(r) ? (int)PTR_ERR(r) : regulator_get_voltage(r);
+		if (!IS_ERR(r))
+			regulator_put(r);
+
+		r = regulator_get_optional(NULL, "vsram_proc12");
+		s12 = IS_ERR(r) ? (int)PTR_ERR(r) : regulator_get_voltage(r);
+		if (!IS_ERR(r))
+			regulator_put(r);
+
+		scnprintf(cpu_vproc_status, sizeof(cpu_vproc_status),
+			  "PROBE vp11=%d vp12=%d vs11=%d vs12=%d",
+			  v11, v12, s11, s12);
+		mutex_unlock(&g_cpu_vproc_lock);
+		return 0;
+	}
+
+	if (mode != 1) {
+		mutex_unlock(&g_cpu_vproc_lock);
+		return -EINVAL;
+	}
+
+	margin = cpu_vsram_margin_uv;
+	if (margin < 25000U)
+		margin = 25000U;
+	if (margin > 125000U)
+		margin = 125000U;
+
+	if (cpu_vproc11_uv)
+		cpu_vproc_apply_rail("vproc11", "vsram_proc11",
+				     &g_reg_vp11, &g_reg_vs11,
+				     cpu_vproc11_uv, margin, p1, sizeof(p1));
+	if (cpu_vproc12_uv)
+		cpu_vproc_apply_rail("vproc12", "vsram_proc12",
+				     &g_reg_vp12, &g_reg_vs12,
+				     cpu_vproc12_uv, margin, p2, sizeof(p2));
+
+	scnprintf(cpu_vproc_status, sizeof(cpu_vproc_status), "%s | %s", p1, p2);
+	mutex_unlock(&g_cpu_vproc_lock);
+	return 0;
+}
+
+static int cpu_vproc_apply_get(char *buf, const struct kernel_param *kp)
+{
+	return scnprintf(buf, PAGE_SIZE, "0\n");
+}
+
+static const struct kernel_param_ops cpu_vproc_apply_ops = {
+	.set = cpu_vproc_apply_set,
+	.get = cpu_vproc_apply_get,
+};
+module_param_cb(cpu_vproc_apply, &cpu_vproc_apply_ops, NULL, 0644);
+MODULE_PARM_DESC(cpu_vproc_apply, "Write 2=read-only probe, 1=apply vproc11/12 floor, 0=release");
+
 static int __init oc_mt6789_init(void)
 {
 	unsigned long addr;
@@ -2774,6 +3007,7 @@ static void __exit oc_mt6789_exit(void)
 	gpu_dyn_release();
 	atomic_set(&g_ddr_dyn_want, 0);
 	ddr_dyn_release();
+	cpu_vproc_release_all();
 	mutex_lock(&oc_lock);
 	g_gpu_oc_active = false;
 	mutex_unlock(&oc_lock);
